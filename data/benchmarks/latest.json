@@ -1,0 +1,26 @@
+{
+  "run_id": "cb4278e51fad4e53a774eed43a6c1123",
+  "seed": 2026,
+  "normal_events_requested": 2000,
+  "events_published": 2127,
+  "fraud_rate_requested": 0.02,
+  "fraud_events": 26,
+  "normal_events": 2101,
+  "elapsed_seconds": 27.254515,
+  "throughput_events_per_second": 78.04,
+  "latency_ms": {
+    "p50": 9411.524,
+    "p95": 18756.763,
+    "p99": 19591.737,
+    "max": 19791.957
+  },
+  "false_positives": 10,
+  "false_negatives": 0,
+  "false_positive_rate": 0.00476,
+  "false_negative_rate": 0.0,
+  "decisions": {
+    "APPROVE": 2091,
+    "CHALLENGE": 0,
+    "BLOCK": 36
+  }
+}

@@ -7,15 +7,24 @@ import os
 import signal
 import threading
 from datetime import UTC, datetime
+from time import perf_counter
 from typing import Any
 
 from kafka import KafkaConsumer, KafkaProducer
 from kafka.admin import KafkaAdminClient, NewTopic
 from kafka.errors import TopicAlreadyExistsError
+from prometheus_client import start_http_server
 from pydantic import ValidationError
 from redis import Redis
 
+from src.observability.metrics import (
+    DECISIONS_EMITTED,
+    PROCESSING_LATENCY,
+    RISK_SCORE,
+    TRANSACTIONS_PROCESSED,
+)
 from src.schemas import TransactionEvent
+from src.scoring import FraudScorer
 from src.state import ApplyStatus, RedisSlidingWindowState
 
 LOGGER = logging.getLogger("fraud.streaming")
@@ -34,10 +43,15 @@ class KafkaTransactionProcessor:
         consumer: Any | None = None,
         producer: Any | None = None,
         state: RedisSlidingWindowState | None = None,
+        scorer: FraudScorer | None = None,
+        decisions_topic: str = "transactions.decisions",
+        metrics_port: int | None = None,
     ) -> None:
         servers = bootstrap_servers.split(",")
         self.input_topic = input_topic
         self.error_topic = error_topic
+        self.decisions_topic = decisions_topic
+        self.metrics_port = metrics_port
         self.consumer = consumer or KafkaConsumer(
             input_topic,
             bootstrap_servers=servers,
@@ -61,7 +75,9 @@ class KafkaTransactionProcessor:
             key_prefix=redis_prefix,
             allowed_lateness_seconds=allowed_lateness_seconds,
         )
+        self.scorer = scorer or FraudScorer()
         self._stopping = threading.Event()
+        self._metrics_started = False
 
     def ensure_topics(self, bootstrap_servers: str, partitions: int = 1) -> None:
         admin = KafkaAdminClient(bootstrap_servers=bootstrap_servers.split(","))
@@ -69,7 +85,7 @@ class KafkaTransactionProcessor:
             existing = set(admin.list_topics())
             required = {
                 topic
-                for topic in (self.input_topic, self.error_topic)
+                for topic in (self.input_topic, self.error_topic, self.decisions_topic)
                 if topic not in existing
             }
             if required:
@@ -97,6 +113,7 @@ class KafkaTransactionProcessor:
         partition: int,
         offset: int,
     ) -> ApplyStatus | None:
+        started = perf_counter()
         try:
             if value is None:
                 raise ValueError("Kafka message value is empty")
@@ -109,6 +126,7 @@ class KafkaTransactionProcessor:
             json.JSONDecodeError,
             ValidationError,
             TypeError,
+            ValueError,
         ) as exc:
             self._publish_error(
                 key=key,
@@ -126,9 +144,52 @@ class KafkaTransactionProcessor:
                 offset,
                 exc,
             )
+            TRANSACTIONS_PROCESSED.labels(outcome="invalid").inc()
+            PROCESSING_LATENCY.observe(perf_counter() - started)
             return None
 
-        result = self.state.apply_event(event)
+        prior_decision = self.state.get_decision_payload(event.tx_id)
+        if prior_decision is not None:
+            self._publish_decision(event, prior_decision)
+            TRANSACTIONS_PROCESSED.labels(outcome="duplicate").inc()
+            PROCESSING_LATENCY.observe(perf_counter() - started)
+            return ApplyStatus.DUPLICATE
+
+        sender_snapshot = self.state.get_user_snapshot(event.sender_id, event.timestamp_utc)
+        receiver_snapshot = self.state.get_user_snapshot(event.receiver_id, event.timestamp_utc)
+        sender_metrics = self.state.preview_metrics(
+            event.sender_id,
+            event.timestamp_utc,
+            direction="outgoing",
+            amount_pen=event.amount_pen,
+            counterparty_id=event.receiver_id,
+        )
+        receiver_metrics = self.state.preview_metrics(
+            event.receiver_id,
+            event.timestamp_utc,
+            direction="incoming",
+            amount_pen=event.amount_pen,
+            counterparty_id=event.sender_id,
+        )
+        scoring_result = self.scorer.evaluate(
+            event,
+            self.state,
+            sender_snapshot,
+            receiver_snapshot,
+            sender_metrics,
+            receiver_metrics,
+        )
+        processing_time = datetime.now(UTC)
+        envelope = {
+            "transaction": event.model_dump(mode="json"),
+            "decision": scoring_result.decision.model_dump(mode="json"),
+            "processing_time_utc": processing_time.isoformat(),
+            "processing_latency_ms": round((perf_counter() - started) * 1000, 3),
+        }
+        envelope_json = json.dumps(envelope, separators=(",", ":"), ensure_ascii=False)
+        result = self.state.apply_event(
+            event, decision_payload=envelope_json, include_metrics=False
+        )
         if result.status is ApplyStatus.TOO_LATE:
             self._publish_error(
                 key=key,
@@ -149,22 +210,41 @@ class KafkaTransactionProcessor:
                 partition,
                 offset,
             )
+            TRANSACTIONS_PROCESSED.labels(outcome="too_late").inc()
         elif result.status is ApplyStatus.DUPLICATE:
+            if result.decision_payload:
+                self._publish_decision(event, result.decision_payload)
+                DECISIONS_EMITTED.labels(
+                    decision=json.loads(result.decision_payload)["decision"]["decision"]
+                ).inc()
+            TRANSACTIONS_PROCESSED.labels(outcome="duplicate").inc()
             LOGGER.info("Ignored duplicate transaction %s", event.tx_id)
         else:
+            if result.decision_payload is None:
+                raise RuntimeError(f"Missing decision outbox for transaction {event.tx_id}")
+            self._publish_decision(event, result.decision_payload)
+            DECISIONS_EMITTED.labels(
+                decision=scoring_result.decision.decision.value
+            ).inc()
+            RISK_SCORE.observe(scoring_result.decision.risk_score)
+            TRANSACTIONS_PROCESSED.labels(outcome="applied").inc()
             LOGGER.debug(
-                "Applied transaction %s; sender 60s window: %s",
+                "Applied transaction %s with score %.1f and decision %s",
                 event.tx_id,
-                result.sender_metrics.windows[60]
-                if result.sender_metrics is not None
-                else "unavailable",
+                scoring_result.decision.risk_score,
+                scoring_result.decision.decision.value,
             )
+        PROCESSING_LATENCY.observe(perf_counter() - started)
         return result.status
 
     def run(self) -> None:
+        if self.metrics_port is not None and not self._metrics_started:
+            start_http_server(self.metrics_port)
+            self._metrics_started = True
         LOGGER.info(
-            "Consuming %s; invalid and late events go to %s",
+            "Consuming %s; decisions go to %s; invalid and late events go to %s",
             self.input_topic,
+            self.decisions_topic,
             self.error_topic,
         )
         try:
@@ -216,6 +296,15 @@ class KafkaTransactionProcessor:
             value=json.dumps(error_record, separators=(",", ":")).encode("utf-8"),
         ).get(timeout=30)
 
+    def _publish_decision(
+        self, event: TransactionEvent, envelope_json: str
+    ) -> None:
+        self.producer.send(
+            self.decisions_topic,
+            key=event.sender_id.encode("utf-8"),
+            value=envelope_json.encode("utf-8"),
+        ).get(timeout=30)
+
 
 def main() -> None:
     parser = argparse.ArgumentParser(
@@ -235,12 +324,17 @@ def main() -> None:
         "--error-topic", default=os.getenv("ERRORS_TOPIC", "transactions.errors")
     )
     parser.add_argument(
+        "--decisions-topic",
+        default=os.getenv("DECISIONS_TOPIC", "transactions.decisions"),
+    )
+    parser.add_argument(
         "--consumer-group", default=os.getenv("CONSUMER_GROUP", "fraud-state-processor")
     )
     parser.add_argument(
         "--redis-prefix", default=os.getenv("REDIS_KEY_PREFIX", "fraud")
     )
     parser.add_argument("--allowed-lateness-seconds", type=int, default=300)
+    parser.add_argument("--metrics-port", type=int, default=8000)
     args = parser.parse_args()
 
     logging.basicConfig(
@@ -255,6 +349,8 @@ def main() -> None:
         consumer_group=args.consumer_group,
         redis_prefix=args.redis_prefix,
         allowed_lateness_seconds=args.allowed_lateness_seconds,
+        decisions_topic=args.decisions_topic,
+        metrics_port=args.metrics_port,
     )
     processor.ensure_topics(args.bootstrap_servers)
     signal.signal(signal.SIGINT, processor.stop)

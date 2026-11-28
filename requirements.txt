@@ -3,3 +3,7 @@ Faker>=24,<40
 PyYAML>=6,<7
 kafka-python>=2.0.2,<3
 redis>=5,<7
+duckdb>=1.1,<2
+pyarrow>=17,<25
+streamlit>=1.38,<2
+prometheus-client>=0.21,<1

@@ -86,6 +86,23 @@ def test_duplicate_is_idempotent_and_does_not_change_window_metrics(
     assert metrics.incoming_count == 0
 
 
+def test_decision_outbox_is_atomic_and_reused_on_duplicate(
+    redis_state: RedisSlidingWindowState,
+) -> None:
+    at = datetime(2026, 11, 27, 12, 0, tzinfo=UTC)
+    event = make_event("outbox-tx", at)
+    original_decision = '{"tx_id":"outbox-tx","risk_score":75}'
+
+    first = redis_state.apply_event(event, decision_payload=original_decision)
+    duplicate = redis_state.apply_event(event, decision_payload='{"risk_score":0}')
+
+    assert first.status is ApplyStatus.APPLIED
+    assert first.decision_payload == original_decision
+    assert duplicate.status is ApplyStatus.DUPLICATE
+    assert duplicate.decision_payload == original_decision
+    assert redis_state.get_decision_payload(event.tx_id) == original_decision
+
+
 def test_out_of_order_events_within_lateness_are_indexed_by_event_time(
     redis_state: RedisSlidingWindowState,
 ) -> None:

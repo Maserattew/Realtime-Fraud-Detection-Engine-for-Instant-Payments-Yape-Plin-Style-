@@ -62,18 +62,20 @@ entregables, criterios de aceptación y estado está en
 
 1. **Entorno base y simulador de tráfico** — completado y verificado.
 2. **Estado en tiempo real y ventanas deslizantes** — completado y verificado localmente.
-3. **Motor de reglas, scoring y decisión** — pendiente.
-4. **Persistencia histórica, benchmarks y tablero** — pendiente.
+3. **Motor de reglas, scoring y decisión** — completado y probado con escenarios sintéticos.
+4. **Persistencia histórica, benchmarks y tablero** — completado y verificado localmente.
 
 Documentación: [Hito 1](docs/phases/fase-1-entorno-y-simulador.md) ·
-[Hito 2](docs/phases/fase-2-estado-y-ventanas.md).
+[Hito 2](docs/phases/fase-2-estado-y-ventanas.md) ·
+[Hito 3](docs/phases/fase-3-reglas-y-scoring.md) ·
+[Hito 4](docs/phases/fase-4-persistencia-benchmarks-tablero.md).
 
 ## 📂 Organización del Repositorio
 
 ```text
 realtime-fraud-detection-pe/
 ├── README.md                          # Visión general, arquitectura, teoría y roadmap
-├── docker-compose.yml                 # Redpanda y Redis para desarrollo local
+├── docker-compose.yml                 # Redpanda, Redis, Prometheus y Grafana
 ├── requirements.txt                   # Dependencias Python
 ├── requirements-dev.txt               # Pruebas y lint
 ├── .env.example                       # Plantilla de variables de entorno
@@ -84,21 +86,30 @@ realtime-fraud-detection-pe/
 │
 ├── config/                            # Perfiles de negocio
 │   ├── business_profiles.yaml         # Curvas de tráfico, montos y tasas de fraude
+│   ├── scoring_thresholds.yaml        # Pesos y umbrales de señales de fraude
 │
 ├── src/                               # Código fuente
 │   ├── schemas/                       # Contratos canónicos
 │   ├── simulator/                     # Generación sintética y productor a Redpanda
 │   ├── state/                         # Ventanas Redis y perfiles contextuales
-│   └── streaming/                     # Worker Kafka, validación e idempotencia
+│   ├── streaming/                     # Worker Kafka, scoring y decisiones
+│   ├── scoring/                       # Señales de fraude y score explicable
+│   ├── storage/                       # Archivado idempotente DuckDB/Parquet
+│   ├── benchmark/                     # Métricas end-to-end con ground truth
+│   ├── dashboard/                     # Vista analítica Streamlit
+│   └── observability/                 # Métricas Prometheus
 │
 └── tests/                             # Pruebas automatizadas
     ├── test_schemas.py                # Validación de contratos canónicos
     ├── test_simulator.py              # Generación y escenarios sintéticos
     ├── test_producer.py               # Publicación y manejo de errores
     ├── test_windows.py                # Ventanas Redis e idempotencia
-    └── test_streaming_processor.py   # Validación y cola de errores
+    ├── test_scoring.py                # Señales y escenarios de fraude
+    ├── test_archive.py                # DuckDB, Parquet y dashboard
+    └── test_streaming_processor.py   # Decisiones, validación y cola de errores
 ```
 
 La especificación de alcance y el plan de trabajo son el documento
 [`Especificación Técnica - Motor de Detección de Fraude en Pagos Instantáneos.md`](./Especificación%20Técnica%20-%20Motor%20de%20Detección%20de%20Fraude%20en%20Pagos%20Instantáneos.md).
-Los módulos de los hitos siguientes se incorporarán conforme se implementen.
+Las cuatro fases/hitos están implementadas; sus entregables, estado y evidencia
+se detallan en [`docs/phases/`](docs/phases/).
