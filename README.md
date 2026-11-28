@@ -10,7 +10,7 @@ Aborda un reto operativo crítico en redes de pagos instantáneos sin recurrir a
 
 ### ¿Por qué Stream Processing + Estado Deslizante + Heurísticas Robustas?
 1. **Decisión de Baja Latencia:** Evalúa transacciones en el camino crítico usando estado rápido en memoria (`Redis` *Sorted Sets* y *Hashes*) y reglas deterministas/estadísticas, evitando la sobrecarga de inferencia pesada.
-2. **Precisión en Event Time e Idempotencia:** Distingue `event_time` de `processing_time`, aplica *watermarks* para eventos tardíos y deduplica reintentos por `transaction_id` ante entregas `at-least-once`.
+2. **Precisión en Event Time e Idempotencia:** Distingue `event_time` de `processing_time`, aplica *watermarks* para eventos tardíos y deduplica reintentos por `tx_id` ante entregas `at-least-once`.
 3. **Puntaje de Riesgo Explicable:** Emite un puntaje transparente ($S \in [0, 100]$) junto con códigos explicativos (`reason_codes`) y persiste eventos históricos y alertas en **Apache Parquet / DuckDB** para auditoría forense y calibración de umbrales.
 
 ---
@@ -20,43 +20,85 @@ El sistema opera sobre un contrato canónico de eventos (`TransactionEvent` y `F
 
 | Perfil / Componente | Alcance Operativo y Dinámica | Campos Clave y Vectores de Fraude |
 | :--- | :--- | :--- |
-| **Billetera Móvil P2P y QR** *(estilo Yape / Plin)* | Picos en almuerzo (12:30–14:30) y salida laboral (18:00–21:30), fines de semana y quincenas; micro-pagos y transferencias en Lima y provincias. | `tx_id`, `timestamp_utc`, `sender_id`, `receiver_id`, `amount_pen`, `tx_type`, `lat`, `lon`, `device_id`, `ip_hash`. |
+| **Billetera Móvil P2P y QR** *(estilo Yape / Plin)* | Picos en almuerzo (12:30–14:30) y salida laboral (18:00–21:30), fines de semana y quincenas; micro-pagos y transferencias en Lima y provincias. | `tx_id`, `timestamp_utc`, `sender_id`, `receiver_id`, `amount_pen`, `currency` (`PEN`), `tx_type`, `lat`, `lon`, `device_id`, `ip_hash`. |
 | **Adquirencia y Comercios de Proximidad** *(bodegas, mercados, transporte)* | Alta densidad en ventanas de abastecimiento matinal y vespertino; tickets pequeños repetitivos y ráfagas en terminales. | **Pitufeo / smurfing**, **cuentas mula** (*fan-in* / drenaje rápido), **rebotes rápidos en grafo** ($A \to B \to C \to D$). |
 | **Transferencias Interbancarias y Agentes** *(banca móvil + agentes)* | Horario bancario y picos de pago de haberes; montos medios a altos con mayor impacto financiero. | **Salto geográfico imposible** (ej. San Isidro a Cusco en 8 minutos con Haversine y velocidad), **toma de cuenta** (nuevo `device_id` + monto atípico). |
 
 ---
+
+## 🏗️ Arquitectura y plan de trabajo
+
+La especificación técnica del repositorio define el alcance y es la fuente de
+verdad de esta arquitectura. El sistema se implementa en **4 fases, una por cada
+hito**:
+
+```text
+Simulador sintético / adaptador real opcional
+                 │ TransactionEvent
+                 ▼
+      Redpanda (transactions.raw)
+                 │
+        Kafka consumer worker
+          ├── Redis: estado y ventanas
+          ├── Motor de reglas: score y reason_codes
+          └── transactions.decisions
+                    ├── Parquet + DuckDB
+                    ├── Grafana: métricas y alertas
+                    └── Streamlit: análisis de decisiones
+```
+
+Los componentes se ejecutan localmente con Docker Compose. Las ventanas se
+basan en `event_time`; Redis conserva estado operacional, y Parquet/DuckDB
+almacena el histórico analítico. El puntaje será de 0 a 100 y cada decisión
+incluirá `reason_codes`. El adaptador de ingesta real es una opción desacoplada,
+no una integración con servicios bancarios de producción.
+
+### Fases (hitos de la especificación)
+
+Cada fase corresponde a un hito de la especificación técnica. El detalle,
+entregables, criterios de aceptación y estado está en
+[`docs/phases/`](docs/phases/). La arquitectura completa está en
+[`docs/architecture.md`](docs/architecture.md).
+
+1. **Entorno base y simulador de tráfico** — completado y verificado.
+2. **Estado en tiempo real y ventanas deslizantes** — completado y verificado localmente.
+3. **Motor de reglas, scoring y decisión** — pendiente.
+4. **Persistencia histórica, benchmarks y tablero** — pendiente.
+
+Documentación: [Hito 1](docs/phases/fase-1-entorno-y-simulador.md) ·
+[Hito 2](docs/phases/fase-2-estado-y-ventanas.md).
 
 ## 📂 Organización del Repositorio
 
 ```text
 realtime-fraud-detection-pe/
 ├── README.md                          # Visión general, arquitectura, teoría y roadmap
-├── docker-compose.yml                 # Stack local: Redpanda, Redis y Grafana opcional
-├── requirements.txt                   # Dependencias de Python (pydantic, redis, duckdb, pyarrow, etc.)
+├── docker-compose.yml                 # Redpanda y Redis para desarrollo local
+├── requirements.txt                   # Dependencias Python
+├── requirements-dev.txt               # Pruebas y lint
 ├── .env.example                       # Plantilla de variables de entorno
 │
-├── docs/                              # Especificación técnica y notas de diseño
-│   ├── technical_spec.md              # Objetivo, alcance, fuentes de datos, teoría e hitos
-│   └── simulator_and_rules.md         # Modelo estocástico, inyectores de fraude y reglas de score
+├── docs/                              # Arquitectura y documentación por hito
+│   ├── architecture.md                # Componentes, responsabilidades y flujo
+│   └── phases/                        # Cuatro documentos, uno por fase/hito
 │
-├── config/                            # Perfiles de configuración
+├── config/                            # Perfiles de negocio
 │   ├── business_profiles.yaml         # Curvas de tráfico, montos y tasas de fraude
-│   └── scoring_thresholds.yaml        # Ventanas, límites de velocidad y pesos del score
-│
-├── data/                              # Lakehouse analítico local y datos de referencia
-│   ├── reference/                     # Coordenadas aproximadas de distritos/ciudades del Perú (INEI / OSM)
-│   └── warehouse/                     # Archivos Parquet particionados y base analítica DuckDB
 │
 ├── src/                               # Código fuente
-│   ├── schemas/                       # Modelos canónicos Pydantic (TransactionEvent, FraudDecision)
-│   ├── simulator/                     # Generador estocástico, inyectores de fraude y adaptador real
-│   ├── streaming/                     # Consumidor Redpanda/Kafka y procesador Bytewax / PySpark
-│   ├── state/                         # Gestor de ventanas deslizantes (ZSET) y perfiles (Hash) en Redis
-│   ├── scoring/                       # Haversine, z-score MAD, rebote en grafo y motor de decisión
-│   ├── storage/                       # Escritura en Parquet / DuckDB para auditoría y consultas forenses
-│   └── dashboard/                     # Interfaz en Streamlit para alertas, scores y latencia
+│   ├── schemas/                       # Contratos canónicos
+│   ├── simulator/                     # Generación sintética y productor a Redpanda
+│   ├── state/                         # Ventanas Redis y perfiles contextuales
+│   └── streaming/                     # Worker Kafka, validación e idempotencia
 │
-└── tests/                             # Suite de pruebas automatizadas y benchmarks
-    ├── test_sliding_windows.py        # Pruebas de bordes temporales y Redis ZSET
-    ├── test_fraud_rules.py            # Pruebas unitarias de pitufeo, salto geográfico, ATO y mulas
-    └── benchmark_latency.py           # Medición de latencia p50/p95/p99 y throughput end-to-end
+└── tests/                             # Pruebas automatizadas
+    ├── test_schemas.py                # Validación de contratos canónicos
+    ├── test_simulator.py              # Generación y escenarios sintéticos
+    ├── test_producer.py               # Publicación y manejo de errores
+    ├── test_windows.py                # Ventanas Redis e idempotencia
+    └── test_streaming_processor.py   # Validación y cola de errores
+```
+
+La especificación de alcance y el plan de trabajo son el documento
+[`Especificación Técnica - Motor de Detección de Fraude en Pagos Instantáneos.md`](./Especificación%20Técnica%20-%20Motor%20de%20Detección%20de%20Fraude%20en%20Pagos%20Instantáneos.md).
+Los módulos de los hitos siguientes se incorporarán conforme se implementen.

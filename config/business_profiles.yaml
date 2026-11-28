@@ -1,0 +1,51 @@
+simulation:
+  accounts: 500
+  merchants: 100
+  base_interarrival_seconds: 0.02
+  peak_hours:
+    - 12
+    - 13
+    - 18
+    - 19
+    - 20
+  peak_multiplier: 2.5
+  payday_days:
+    - 1
+    - 15
+    - 30
+  payday_multiplier: 1.8
+  duplicate_rate: 0.005
+  out_of_order_rate: 0.01
+  fraud_rate: 0.02
+  locations:
+    - name: Lima
+      lat: -12.0464
+      lon: -77.0428
+    - name: Cusco
+      lat: -13.5320
+      lon: -71.9675
+    - name: Arequipa
+      lat: -16.4090
+      lon: -71.5375
+    - name: Trujillo
+      lat: -8.1116
+      lon: -79.0288
+  profiles:
+    - name: wallet_p2p_qr
+      weight: 0.60
+      tx_types: [P2P, QR_MERCHANT]
+      amount_lognormal_mu: 2.4
+      amount_lognormal_sigma: 1.0
+      max_amount_pen: 500.0
+    - name: proximity_merchants
+      weight: 0.25
+      tx_types: [QR_MERCHANT]
+      amount_lognormal_mu: 2.8
+      amount_lognormal_sigma: 0.8
+      max_amount_pen: 800.0
+    - name: interbank_agents
+      weight: 0.15
+      tx_types: [INTERBANK]
+      amount_lognormal_mu: 4.0
+      amount_lognormal_sigma: 1.0
+      max_amount_pen: 10000.0
