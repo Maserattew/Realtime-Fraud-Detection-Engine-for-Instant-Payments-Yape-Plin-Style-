@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from decimal import Decimal
 from enum import Enum
+from typing import Any
 
 from redis import Redis
 
@@ -14,7 +15,7 @@ WINDOWS_SECONDS = (60, 300, 3600, 86400)
 
 _APPLY_EVENT_SCRIPT = """
 if redis.call("EXISTS", KEYS[1]) == 1 then
-    return {0, "duplicate"}
+    return {0, "duplicate", redis.call("GET", KEYS[9]) or ""}
 end
 
 local event_time = tonumber(ARGV[1])
@@ -55,7 +56,11 @@ local last_event_time = tonumber(redis.call("HGET", KEYS[6], "last_event_time_ms
 if event_time >= last_event_time then
     redis.call("HSET", KEYS[6], "last_event_time_ms", event_time)
     redis.call("HSET", KEYS[6], "last_tx_id", ARGV[7])
-    if ARGV[8] ~= "" and ARGV[9] ~= "" then
+end
+if ARGV[8] ~= "" and ARGV[9] ~= "" then
+    local last_location_time = tonumber(
+        redis.call("HGET", KEYS[6], "last_location_event_time_ms") or "-1")
+    if event_time >= last_location_time then
         redis.call("HSET", KEYS[6],
             "last_lat", ARGV[8],
             "last_lon", ARGV[9],
@@ -75,7 +80,10 @@ redis.call("EXPIRE", KEYS[3], ttl_seconds)
 redis.call("EXPIRE", KEYS[4], ttl_seconds)
 redis.call("EXPIRE", KEYS[5], ttl_seconds)
 
-return {1, tostring(next_sender_max), tostring(next_receiver_max)}
+if ARGV[10] ~= "" then
+    redis.call("SET", KEYS[9], ARGV[10], "EX", ttl_seconds)
+end
+return {1, tostring(next_sender_max), tostring(next_receiver_max), ARGV[10]}
 """
 
 
@@ -107,6 +115,14 @@ class StateUpdateResult:
     status: ApplyStatus
     sender_metrics: UserWindowMetrics | None = None
     receiver_metrics: UserWindowMetrics | None = None
+    decision_payload: str | None = None
+
+
+@dataclass(frozen=True)
+class UserStateSnapshot:
+    profile: dict[str, str]
+    outgoing: tuple[dict[str, Any], ...]
+    incoming: tuple[dict[str, Any], ...]
 
 
 class RedisSlidingWindowState:
@@ -144,7 +160,12 @@ class RedisSlidingWindowState:
             windows_seconds=windows_seconds,
         )
 
-    def apply_event(self, event: TransactionEvent) -> StateUpdateResult:
+    def apply_event(
+        self,
+        event: TransactionEvent,
+        decision_payload: str | None = None,
+        include_metrics: bool = True,
+    ) -> StateUpdateResult:
         event_time_ms = int(event.timestamp_utc.timestamp() * 1000)
         sender_outgoing = self._event_entry(
             event, direction="outgoing", counterparty_id=event.receiver_id
@@ -161,6 +182,7 @@ class RedisSlidingWindowState:
             self._user_key(event.sender_id, "profile"),
             self._user_key(event.sender_id, "metadata"),
             self._user_key(event.receiver_id, "metadata"),
+            self._key("decision-outbox", event.tx_id),
         ]
         result = self._apply_event(
             keys=keys,
@@ -174,20 +196,67 @@ class RedisSlidingWindowState:
                 event.tx_id,
                 "" if event.lat is None else event.lat,
                 "" if event.lon is None else event.lon,
+                decision_payload or "",
             ],
         )
         code = int(result[0])
         if code == 0:
-            return StateUpdateResult(ApplyStatus.DUPLICATE)
+            return StateUpdateResult(
+                ApplyStatus.DUPLICATE,
+                decision_payload=result[2] or None,
+            )
         if code == -1:
             return StateUpdateResult(ApplyStatus.TOO_LATE)
+        if not include_metrics:
+            return StateUpdateResult(
+                ApplyStatus.APPLIED,
+                decision_payload=result[3] or None,
+            )
         sender_metrics = self.get_user_metrics(event.sender_id, event.timestamp_utc)
         receiver_metrics = self.get_user_metrics(event.receiver_id, event.timestamp_utc)
         return StateUpdateResult(
             ApplyStatus.APPLIED,
             sender_metrics=sender_metrics,
             receiver_metrics=receiver_metrics,
+            decision_payload=result[3] or None,
         )
+
+    def preview_metrics(
+        self,
+        user_id: str,
+        event_time_utc: datetime,
+        direction: str,
+        amount_pen: Decimal,
+        counterparty_id: str,
+    ) -> UserWindowMetrics:
+        if direction not in {"outgoing", "incoming"}:
+            raise ValueError("direction must be outgoing or incoming")
+        metrics = self.get_user_metrics(user_id, event_time_utc)
+        updated_windows: dict[int, WindowMetrics] = {}
+        recent_recipients = (
+            self._recent_recipients_by_window(user_id, event_time_utc)
+            if direction == "outgoing"
+            else {}
+        )
+        for duration, window in metrics.windows.items():
+            if direction == "outgoing":
+                updated_windows[duration] = replace(
+                    window,
+                    outgoing_count=window.outgoing_count + 1,
+                    outgoing_amount_pen=window.outgoing_amount_pen + amount_pen,
+                    distinct_recipients=window.distinct_recipients
+                    + int(
+                        counterparty_id
+                        not in recent_recipients[duration]
+                    ),
+                )
+            else:
+                updated_windows[duration] = replace(
+                    window,
+                    incoming_count=window.incoming_count + 1,
+                    incoming_amount_pen=window.incoming_amount_pen + amount_pen,
+                )
+        return UserWindowMetrics(user_id, event_time_utc, updated_windows)
 
     def get_user_metrics(self, user_id: str, event_time_utc: datetime) -> UserWindowMetrics:
         event_time_ms = int(event_time_utc.timestamp() * 1000)
@@ -228,11 +297,89 @@ class RedisSlidingWindowState:
     def get_profile(self, user_id: str) -> dict[str, str]:
         return self.redis.hgetall(self._user_key(user_id, "profile"))
 
+    def get_decision_payload(self, transaction_id: str) -> str | None:
+        return self.redis.get(self._key("decision-outbox", transaction_id))
+
+    def get_user_snapshot(
+        self, user_id: str, event_time_utc: datetime, lookback_seconds: int = 86400
+    ) -> UserStateSnapshot:
+        event_time_ms = int(event_time_utc.timestamp() * 1000)
+        minimum_score = event_time_ms - lookback_seconds * 1000
+        pipeline = self.redis.pipeline(transaction=False)
+        pipeline.hgetall(self._user_key(user_id, "profile"))
+        pipeline.zrangebyscore(
+            self._user_key(user_id, "outgoing"), minimum_score, event_time_ms
+        )
+        pipeline.zrangebyscore(
+            self._user_key(user_id, "incoming"), minimum_score, event_time_ms
+        )
+        profile, outgoing, incoming = pipeline.execute()
+        return UserStateSnapshot(
+            profile=profile,
+            outgoing=tuple(json.loads(entry) for entry in outgoing),
+            incoming=tuple(json.loads(entry) for entry in incoming),
+        )
+
+    def has_recent_path(
+        self,
+        start_user_id: str,
+        target_user_id: str,
+        event_time_utc: datetime,
+        lookback_seconds: int,
+        max_edges: int,
+        max_neighbors_per_node: int,
+    ) -> bool:
+        if start_user_id == target_user_id:
+            return True
+        event_time_ms = int(event_time_utc.timestamp() * 1000)
+        minimum_score = event_time_ms - lookback_seconds * 1000
+        frontier = {start_user_id}
+        visited = {start_user_id}
+
+        for _ in range(max_edges):
+            next_frontier: set[str] = set()
+            for user_id in frontier:
+                entries = self.redis.zrangebyscore(
+                    self._user_key(user_id, "outgoing"),
+                    minimum_score,
+                    event_time_ms,
+                    start=0,
+                    num=max_neighbors_per_node,
+                )
+                for entry in entries:
+                    counterparty = json.loads(entry)["counterparty_id"]
+                    if counterparty == target_user_id:
+                        return True
+                    if counterparty not in visited:
+                        visited.add(counterparty)
+                        next_frontier.add(counterparty)
+            frontier = next_frontier
+            if not frontier:
+                break
+        return False
+
     def _key(self, namespace: str, value: str) -> str:
         return f"{self.key_prefix}:{namespace}:{value}"
 
     def _user_key(self, user_id: str, namespace: str) -> str:
         return f"{self.key_prefix}:user:{user_id}:{namespace}"
+
+    def _recent_recipients_by_window(
+        self, user_id: str, event_time_utc: datetime
+    ) -> dict[int, set[str]]:
+        event_time_ms = int(event_time_utc.timestamp() * 1000)
+        key = self._user_key(user_id, "outgoing")
+        pipeline = self.redis.pipeline(transaction=False)
+        for duration in self.windows_seconds:
+            pipeline.zrangebyscore(
+                key, event_time_ms - duration * 1000, event_time_ms
+            )
+        return {
+            duration: {
+                json.loads(entry)["counterparty_id"] for entry in entries
+            }
+            for duration, entries in zip(self.windows_seconds, pipeline.execute())
+        }
 
     @staticmethod
     def _event_entry(

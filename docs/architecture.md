@@ -25,12 +25,12 @@ de 0 a 100. El entorno de referencia es local y de costo cero.
 ```mermaid
 flowchart LR
     P[Simulador o adaptador] -->|TransactionEvent| K[Redpanda]
-    K --> W[Worker Kafka Python]
+    K --> W[Worker Kafka Python + reglas]
     W --> R[(Redis)]
     R --> W
-    W --> S[Reglas de riesgo]
-    S -->|FraudDecision| O[Redpanda: decisiones]
-    S --> D[Parquet / DuckDB]
+    W -->|FraudDecision| O[Redpanda: decisiones]
+    O --> A[Sink Kafka]
+    A --> D[Parquet / DuckDB]
     D --> U[Streamlit: análisis]
     O --> U
     W --> G[Grafana: métricas]
@@ -40,10 +40,10 @@ flowchart LR
 2. El procesador deduplica por `tx_id` y evalúa por `timestamp_utc` (tiempo de
    evento), no solo por el momento de recepción.
 3. Redis mantiene el estado acotado necesario para las reglas y ventanas.
-4. El motor de decisión de la fase 3 emitirá el puntaje y sus códigos
-   explicativos.
-5. El almacenamiento y las vistas de las fases posteriores conservarán y
-   mostrarán la salida.
+4. El motor de scoring calcula el puntaje, genera `reason_codes` y publica la
+   decisión en `transactions.decisions`.
+5. El sink persiste decisiones y etiquetas de prueba en DuckDB y Parquet; los
+   tableros consultan el histórico y las métricas operativas.
 
 ## Decisiones de diseño
 
@@ -59,10 +59,10 @@ flowchart LR
   almacenamiento durable; Parquet/DuckDB servirá para auditoría.
 - **Reglas explicables:** cada señal que afecte el puntaje debe poder reflejarse
   en `reason_codes`. Umbrales y pesos se externalizarán en configuración.
-- **Despliegue incremental:** Docker Compose levanta Redpanda y Redis desde el
-  Hito 1; los servicios de procesamiento, almacenamiento y observabilidad se
-  añadirán en sus hitos. Los contratos y reglas puras se prueban sin levantar
-  toda la infraestructura.
+- **Despliegue local:** Docker Compose levanta Redpanda, Redis, Prometheus y
+  Grafana. El worker, el sink y Streamlit se ejecutan como procesos Python.
+  Las reglas y contratos tienen pruebas automatizadas; las integraciones con
+  Redis/Kafka se verifican localmente.
 - **Procesamiento en el Hito 2:** el worker Kafka en Python utiliza commit
   manual coordinado con el estado Redis idempotente. El diseño mantiene el
   contrato canónico independiente de la tecnología de consumo.
@@ -73,8 +73,8 @@ flowchart LR
 | --- | --- | --- |
 | 1. Entorno base y simulador de tráfico | Docker Compose, contratos canónicos y productor sintético con escenarios trazables. | Completado y verificado |
 | 2. Estado en tiempo real y ventanas deslizantes | Redis, deduplicación idempotente y ventanas por `event_time` con tardanza controlada. | Completado y verificado localmente |
-| 3. Motor de reglas, scoring y decisión | Señales de fraude, score ponderado y decisiones explicables en el tópico de salida. | Pendiente |
-| 4. Persistencia histórica, benchmarks y tablero | Parquet/DuckDB, medición p50/p95/p99 y throughput, y dashboard local. | Pendiente |
+| 3. Motor de reglas, scoring y decisión | Señales de fraude, score ponderado y decisiones explicables en el tópico de salida. | Completado y probado |
+| 4. Persistencia histórica, benchmarks y tablero | Parquet/DuckDB, medición p50/p95/p99 y throughput, y dashboard local. | Completado y verificado localmente |
 
 El alcance y registro de cada fase se mantiene en `docs/phases/`; esta división
 corresponde exactamente a los cuatro hitos de la especificación técnica.

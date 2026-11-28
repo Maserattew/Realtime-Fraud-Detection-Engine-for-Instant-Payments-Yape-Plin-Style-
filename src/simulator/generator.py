@@ -46,6 +46,7 @@ class SyntheticTransactionGenerator:
         self.start_time = self._as_utc(start_time or datetime.now(UTC))
         self.current_time = self.start_time
         self._event_number = 0
+        self._scenario_number = 0
         self.locations = self.config["locations"]
         self.accounts = [
             {
@@ -132,8 +133,17 @@ class SyntheticTransactionGenerator:
         sender = self.random.choice(self.accounts)
         tx_type = self.random.choice(profile["tx_types"])
         if tx_type == "QR_MERCHANT":
-            receiver = self.random.choice(self.merchants)
-            location = receiver["location"]
+            local_merchants = [
+                merchant
+                for merchant in self.merchants
+                if merchant["location"]["name"] == sender["location"]["name"]
+            ]
+            receiver = (
+                self.random.choice(local_merchants)
+                if local_merchants
+                else self.random.choice(self.merchants)
+            )
+            location = sender["location"]
         else:
             receiver_id = self.random.choice(self._frequent_contacts[sender["id"]])
             receiver = self._accounts_by_id[receiver_id]
@@ -163,8 +173,18 @@ class SyntheticTransactionGenerator:
         if pattern not in FRAUD_PATTERNS:
             raise ValueError(f"Unknown fraud pattern: {pattern}")
 
-        accounts = self.random.sample(self.accounts, k=5)
-        first, second, third, fourth, fifth = accounts
+        self._scenario_number += 1
+        scenario_prefix = f"fraud-scenario-{self._scenario_number:06d}"
+        selected_accounts = self.random.sample(self.accounts, k=12)
+        accounts = [
+            {
+                **account,
+                "id": f"{scenario_prefix}-user-{index:02d}",
+                "device_id": f"{scenario_prefix}-device-{index:02d}",
+            }
+            for index, account in enumerate(selected_accounts)
+        ]
+        first, second, third, fourth, fifth = accounts[:5]
         samples: list[SimulationRecord] = []
 
         def append(
@@ -175,6 +195,7 @@ class SyntheticTransactionGenerator:
             location: dict[str, Any] | None = None,
             device_id: str | None = None,
             timestamp: datetime | None = None,
+            is_fraud: bool = True,
         ) -> None:
             samples.append(
                 SimulationRecord(
@@ -187,14 +208,19 @@ class SyntheticTransactionGenerator:
                         device_id or sender["device_id"],
                         timestamp,
                     ),
-                    is_fraud=True,
+                    is_fraud=is_fraud,
                     fraud_pattern=pattern,
                 )
             )
 
         if pattern == "SMURFING":
-            for receiver in accounts[1:]:
-                append(first, receiver, 8.50)
+            for index, receiver in enumerate(accounts[1:11]):
+                append(
+                    first,
+                    receiver,
+                    8.50,
+                    is_fraud=index == 9,
+                )
         elif pattern == "IMPOSSIBLE_TRAVEL":
             far_location = next(
                 place
@@ -202,7 +228,14 @@ class SyntheticTransactionGenerator:
                 if place["name"] != first["location"]["name"]
             )
             first_time = self._next_time()
-            append(first, second, 75.00, location=first["location"], timestamp=first_time)
+            append(
+                first,
+                second,
+                75.00,
+                location=first["location"],
+                timestamp=first_time,
+                is_fraud=False,
+            )
             append(
                 first,
                 third,
@@ -211,9 +244,9 @@ class SyntheticTransactionGenerator:
                 timestamp=first_time + timedelta(minutes=8),
             )
         elif pattern == "MULE_ACCOUNT":
-            for sender in accounts[1:]:
-                append(sender, first, 20.00)
-            append(first, fifth, 85.00)
+            for index, sender in enumerate(accounts[1:7]):
+                append(sender, first, 50.00, is_fraud=index == 5)
+            append(first, fifth, 240.00)
         elif pattern == "ACCOUNT_TAKEOVER":
             append(
                 first,
@@ -223,9 +256,9 @@ class SyntheticTransactionGenerator:
                 device_id=f"new-device-{self._event_number + 1:08d}",
             )
         elif pattern == "GRAPH_REBOUND":
-            append(first, second, 35.00)
-            append(second, third, 34.00)
-            append(third, fourth, 33.00)
+            append(first, second, 35.00, is_fraud=False)
+            append(second, third, 34.00, is_fraud=False)
+            append(third, fourth, 33.00, is_fraud=False)
             append(fourth, first, 32.00)
         return samples
 

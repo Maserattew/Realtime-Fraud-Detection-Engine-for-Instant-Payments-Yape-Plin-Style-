@@ -1,0 +1,33 @@
+scoring:
+  approve_max: 24
+  challenge_max: 59
+  weights:
+    velocity_smurfing: 65
+    impossible_travel: 70
+    amount_anomaly: 60
+    new_device: 60
+    mule_fan_in: 65
+    mule_fast_drain: 65
+    graph_rebound: 70
+  velocity:
+    max_count_60s: 10
+    min_distinct_recipients_60s: 10
+    small_amount_pen: 50
+  location:
+    max_speed_kmh: 900
+  amount:
+    min_history: 8
+    modified_z_threshold: 5
+    zero_mad_multiplier: 3
+    fallback_amount_pen: 1500
+  device:
+    min_observations: 3
+  mule:
+    min_distinct_senders_5m: 6
+    fast_drain_min_received_pen: 100
+    fast_drain_ratio: 0.8
+    rapid_transfer_seconds: 300
+  graph:
+    lookback_seconds: 300
+    max_path_edges: 3
+    max_neighbors_per_node: 64

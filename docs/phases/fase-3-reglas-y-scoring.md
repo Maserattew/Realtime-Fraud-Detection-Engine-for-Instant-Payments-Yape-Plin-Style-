@@ -1,25 +1,38 @@
 # Fase 3 — Hito 3: Motor de reglas, scoring y decisión
 
-**Estado:** Pendiente
+**Estado:** Completado y probado localmente
 
-## Meta
+## Entregables
 
-Evaluar cada transacción con señales deterministas/estadísticas y emitir una
-decisión explicable con puntaje entre 0 y 100.
+- `FraudScorer` evalúa velocidad/pitufeo, viaje imposible con Haversine,
+  anomalía de importe mediante MAD/z-score robusto, dispositivo nuevo, fan-in y
+  drenaje de cuenta mula, y rebote en el grafo.
+- Pesos y límites `APPROVE`/`CHALLENGE`/`BLOCK` son configurables en
+  `config/scoring_thresholds.yaml`.
+- Cada `FraudDecision` conserva `risk_score` y `reason_codes`; el worker publica
+  el sobre de decisión en `transactions.decisions`.
+- El simulador separa las identidades de cada escenario de las cuentas del
+  tráfico normal. La etiqueta de fraude se asigna al evento que vuelve
+  detectable el patrón; los eventos previos son contexto, no falsos negativos.
 
-## Trabajo previsto
+## Calibración aplicada
 
-- Implementar detección de velocidad/pitufeo, viaje imposible con Haversine,
-  monto atípico con MAD o z-score robusto, dispositivo nuevo y patrones de
-  cuenta mula/rebote en grafo.
-- Combinar señales con pesos configurables.
-- Aplicar umbrales configurables para `APPROVE`, `CHALLENGE` y `BLOCK`.
-- Incluir `reason_codes` en `FraudDecision` y publicar en
-  `transactions.decisions`.
+- Pitufeo: al menos 10 transferencias pequeñas a 10 destinatarios distintos en
+  60 segundos.
+- Mula: fan-in P2P desde 6 remitentes distintos en 5 minutos; el drenaje exige
+  retirar al menos el 80% del importe recibido.
+- Anomalía de importe: mínimo 8 observaciones, z-score modificado de 5 o
+  importe de respaldo de S/ 1.500.
+- Los patrones sintéticos usan cuentas aisladas para no contaminar las
+  etiquetas normales con el estado de una secuencia fraudulenta.
 
-## Criterios de aceptación
+## Verificación
 
-- Las señales y el cálculo de score tienen pruebas unitarias enfocadas.
-- Los escenarios de fraude del simulador producen score alto consistentemente.
-- Las transacciones normales son aprobadas mayoritariamente.
-- La decisión publicada es válida según el contrato y explica sus señales.
+- Pruebas focalizadas cubren las señales y verifican que cada escenario
+  sintético coincida con su ground truth accionable.
+- La suite completa del repositorio pasa con Redis local.
+- En el benchmark end-to-end más reciente, 26 de 26 transacciones etiquetadas
+  como fraude recibieron una decisión distinta de `APPROVE`.
+
+Los umbrales están calibrados para el simulador local; deben recalibrarse con
+datos representativos antes de usarse como política de producción.
