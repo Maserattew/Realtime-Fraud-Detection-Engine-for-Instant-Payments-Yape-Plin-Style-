@@ -70,6 +70,9 @@ Documentación: [Hito 1](docs/phases/fase-1-entorno-y-simulador.md) ·
 [Hito 3](docs/phases/fase-3-reglas-y-scoring.md) ·
 [Hito 4](docs/phases/fase-4-persistencia-benchmarks-tablero.md).
 
+Para una explicación de principio a fin, consulta la
+[guía general del proyecto](docs/guia-general-del-proyecto.md).
+
 ## 📂 Organización del Repositorio
 
 ```text
